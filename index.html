@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Holographic Finger Tracker</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; font-family: 'Courier New', monospace; overflow: hidden; }
+#container { position: relative; width: 100vw; height: 100vh; background: #000; }
+#video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; }
+#canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+#hud { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+#status { position: absolute; top: 16px; left: 16px; color: #00ff9f; font-size: 11px; letter-spacing: 2px; text-transform: uppercase; opacity: 0.8; }
+#gesture-label { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #00ffff; font-size: 22px; letter-spacing: 6px; text-transform: uppercase; opacity: 0; transition: opacity 0.3s; text-shadow: 0 0 20px #00ffff; pointer-events: none; }
+#corner-tl, #corner-tr, #corner-bl, #corner-br { position: absolute; width: 24px; height: 24px; border-color: #00ff9f; border-style: solid; opacity: 0.5; }
+#corner-tl { top: 12px; left: 12px; border-width: 2px 0 0 2px; }
+#corner-tr { top: 12px; right: 12px; border-width: 2px 2px 0 0; }
+#corner-bl { bottom: 12px; left: 12px; border-width: 0 0 2px 2px; }
+#corner-br { bottom: 12px; right: 12px; border-width: 0 2px 2px 0; }
+#scanline { position: absolute; top: 0; left: 0; width: 100%; height: 2px; background: linear-gradient(90deg, transparent, #00ff9f33, transparent); animation: scan 4s linear infinite; }
+@keyframes scan { 0% { top: 0; } 100% { top: 100%; } }
+#loading-overlay { position: absolute; inset: 0; background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 100; }
+#loading-text { color: #00ff9f; font-size: 13px; letter-spacing: 4px; margin-bottom: 12px; }
+#loading-bar { width: 200px; height: 2px; background: #0a2a1a; }
+#loading-fill { height: 100%; width: 0%; background: #00ff9f; transition: width 0.3s; }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="hud">
+    <div id="corner-tl"></div><div id="corner-tr"></div>
+    <div id="corner-bl"></div><div id="corner-br"></div>
+    <div id="scanline"></div>
+    <div id="status">⬡ NEURAL TRACKING ACTIVE — 0 HANDS</div>
+    <div id="gesture-label">CONVERGENCE DETECTED</div>
+  </div>
+  <div id="loading-overlay">
+    <div id="loading-text">LOADING HOLOGRAPHIC SYSTEM</div>
+    <div id="loading-bar"><div id="loading-fill"></div></div>
+  </div>
+</div>
+
+<canvas id="morph-canvas" width="200" height="200" style="display:none;"></canvas>
+
+<script>
+// ============================================================
+// CONFIG — TUNE EVERYTHING HERE
+// ============================================================
+const CFG = {
+  // === GLOW COLORS ===
+  primaryColor:   '#00ff9f',   // main neon green
+  accentColor:    '#00ffff',   // cyan accent
+  jointColor:     '#00ff9f',   // fingertip joint dot color
+  lineColor:      '#00ffff',   // connector line color
+  palmColor:      '#00ff9f',   // palm skeleton color
+
+  // === LINE STYLE ===
+  lineWidth:       1.5,        // connector line thickness (px)
+  glowBlur:        18,         // glow blur radius (px)
+  glowIntensity:   0.7,        // glow alpha (0-1)
+  jointRadius:     5,          // fingertip dot radius (px)
+  innerJointRadius: 2,         // inner bright dot radius
+
+  // === TRIGGER SENSITIVITY ===
+  // How close (normalized 0-1) ALL fingertips must cluster to trigger morph
+  pinchThreshold:  0.10,       // lower = tighter pinch needed
+  // How many frames to hold pinch before triggering
+  pinchHoldFrames: 8,
+
+  // === SMOOTHING ===
+  smoothFactor:    0.6,        // 0 = raw/fast, 1 = frozen. 0.5-0.65 recommended
+
+  // === MORPH OBJECT ===
+  // Change morphType to: 'sphere' | 'star' | 'hex' | 'eye' | 'rune'
+  morphType:       'sphere',
+
+  // === PARTICLE FX ===
+  particleCount:   40,
+  particleLifespan: 60,        // frames
+};
+
+// ============================================================
+// MEDIAPIPE FINGER LANDMARK INDICES
+// 0=WRIST, 4=THUMB_TIP, 8=INDEX_TIP, 12=MIDDLE_TIP, 16=RING_TIP, 20=PINKY_TIP
+// ============================================================
+const FINGERTIPS = [4, 8, 12, 16, 20];
+const PALM_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17]
+];
+
+const video       = document.getElementById('video');
+const canvas      = document.getElementById('canvas');
+const ctx         = canvas.getContext('2d');
+const morphCanvas = document.getElementById('morph-canvas');
+const mCtx        = morphCanvas.getContext('2d');
+const statusEl    = document.getElementById('status');
+const gestureLabel = document.getElementById('gesture-label');
+const loadingOverlay = document.getElementById('loading-overlay');
+const loadingFill    = document.getElementById('loading-fill');
+
+let smoothedHands = [];
+let pinchCounter  = 0;
+let morphActive   = false;
+let morphAlpha    = 0;
+let morphX = 0, morphY = 0;
+let particles  = [];
+let animFrame  = 0;
+let morphAngle = 0;
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ============================================================
+// SMOOTHING — exponential moving average per landmark
+// ============================================================
+function smoothHand(prev, curr, f) {
+  if (!prev) return curr.map(p => ({ ...p }));
+  return curr.map((pt, i) => ({
+    x: prev[i] ? prev[i].x * f + pt.x * (1 - f) : pt.x,
+    y: prev[i] ? prev[i].y * f + pt.y * (1 - f) : pt.y,
+    z: prev[i] ? prev[i].z * f + pt.z * (1 - f) : pt.z,
+  }));
+}
+
+// ============================================================
+// MORPH DRAWING
+// Change CFG.morphType to swap: 'sphere' | 'star' | 'hex' | 'eye' | 'rune'
+// ============================================================
+function drawMorphObject(alpha, angle) {
+  mCtx.clearRect(0, 0, 200, 200);
+  mCtx.save();
+  mCtx.translate(100, 100);
+  mCtx.rotate(angle);
+  mCtx.globalAlpha = alpha;
+
+  const t = CFG.morphType;
+
+  if (t === 'sphere') {
+    const r = 70;
+    // Latitude rings
+    for (let i = 0; i <= 5; i++) {
+      const lat  = -r + (2 * r / 5) * i;
+      const rLat = Math.sqrt(Math.max(0, r * r - lat * lat));
+      mCtx.beginPath();
+      mCtx.ellipse(0, lat, rLat, rLat * 0.35, 0, 0, Math.PI * 2);
+      mCtx.strokeStyle = CFG.accentColor;
+      mCtx.lineWidth = 0.8;
+      mCtx.globalAlpha = alpha * 0.5;
+      mCtx.stroke();
+    }
+    // Longitude rings
+    for (let i = 0; i < 6; i++) {
+      const a = (Math.PI / 6) * i;
+      mCtx.beginPath();
+      mCtx.ellipse(0, 0, r, r * 0.35, a, 0, Math.PI * 2);
+      mCtx.strokeStyle = CFG.primaryColor;
+      mCtx.lineWidth = 0.8;
+      mCtx.globalAlpha = alpha * 0.6;
+      mCtx.stroke();
+    }
+    // Outer circle
+    mCtx.beginPath();
+    mCtx.arc(0, 0, r, 0, Math.PI * 2);
+    mCtx.strokeStyle = CFG.primaryColor;
+    mCtx.lineWidth = 1.5;
+    mCtx.globalAlpha = alpha;
+    mCtx.stroke();
+    // Core glow fill
+    mCtx.globalAlpha = alpha * 0.15;
+    mCtx.beginPath();
+    mCtx.arc(0, 0, r, 0, Math.PI * 2);
+    mCtx.fillStyle = CFG.accentColor;
+    mCtx.fill();
+
+  } else if (t === 'star') {
+    drawStar(mCtx, 0, 0, 5, 75, 30, alpha);
+
+  } else if (t === 'hex') {
+    drawPolygon(mCtx, 0, 0, 75, 6, alpha);
+    drawPolygon(mCtx, 0, 0, 50, 6, alpha * 0.6);
+    drawPolygon(mCtx, 0, 0, 25, 6, alpha * 0.4);
+
+  } else if (t === 'eye') {
+    mCtx.globalAlpha = alpha;
+    mCtx.beginPath();
+    mCtx.moveTo(-70, 0);
+    mCtx.quadraticCurveTo(0, -50, 70, 0);
+    mCtx.quadraticCurveTo(0, 50, -70, 0);
+    mCtx.closePath();
+    mCtx.strokeStyle = CFG.primaryColor;
+    mCtx.lineWidth = 1.5;
+    mCtx.stroke();
+    mCtx.beginPath();
+    mCtx.arc(0, 0, 28, 0, Math.PI * 2);
+    mCtx.strokeStyle = CFG.accentColor;
+    mCtx.stroke();
+    mCtx.beginPath();
+    mCtx.arc(0, 0, 10, 0, Math.PI * 2);
+    mCtx.fillStyle = CFG.accentColor;
+    mCtx.globalAlpha = alpha * 0.9;
+    mCtx.fill();
+
+  } else if (t === 'rune') {
+    mCtx.globalAlpha = alpha;
+    mCtx.strokeStyle = CFG.primaryColor;
+    mCtx.lineWidth = 2;
+    const pts = [[0,-75],[20,-25],[65,-25],[30,10],[45,65],[0,35],[-45,65],[-30,10],[-65,-25],[-20,-25]];
+    mCtx.beginPath();
+    pts.forEach((p, i) => i === 0 ? mCtx.moveTo(p[0], p[1]) : mCtx.lineTo(p[0], p[1]));
+    mCtx.closePath();
+    mCtx.stroke();
+    mCtx.beginPath();
+    mCtx.arc(0, 0, 15, 0, Math.PI * 2);
+    mCtx.fillStyle = CFG.accentColor;
+    mCtx.globalAlpha = alpha * 0.8;
+    mCtx.fill();
+  }
+
+  mCtx.restore();
+}
+
+function drawStar(c, x, y, pts, ro, ri, alpha) {
+  c.beginPath();
+  for (let i = 0; i < pts * 2; i++) {
+    const r = i % 2 === 0 ? ro : ri;
+    const a = (Math.PI / pts) * i - Math.PI / 2;
+    i === 0 ? c.moveTo(x + r * Math.cos(a), y + r * Math.sin(a))
+             : c.lineTo(x + r * Math.cos(a), y + r * Math.sin(a));
+  }
+  c.closePath();
+  c.strokeStyle = CFG.primaryColor;
+  c.lineWidth = 1.5;
+  c.globalAlpha = alpha;
+  c.stroke();
+}
+
+function drawPolygon(c, x, y, r, sides, alpha) {
+  c.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = (Math.PI * 2 / sides) * i - Math.PI / 6;
+    i === 0 ? c.moveTo(x + r * Math.cos(a), y + r * Math.sin(a))
+             : c.lineTo(x + r * Math.cos(a), y + r * Math.sin(a));
+  }
+  c.closePath();
+  c.strokeStyle = CFG.primaryColor;
+  c.lineWidth = 1.5;
+  c.globalAlpha = alpha;
+  c.stroke();
+}
+
+// ============================================================
+// PARTICLES
+// ============================================================
+function spawnParticles(x, y) {
+  for (let i = 0; i < CFG.particleCount; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 0.5 + Math.random() * 2.5;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: CFG.particleLifespan,
+      maxLife: CFG.particleLifespan,
+      size: 1 + Math.random() * 2,
+      color: Math.random() > 0.5 ? CFG.primaryColor : CFG.accentColor,
+    });
+  }
+}
+
+function updateParticles() {
+  particles = particles.filter(p => p.life > 0);
+  particles.forEach(p => {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.03;
+    p.vx *= 0.98;
+    p.life--;
+    const a = (p.life / p.maxLife) * 0.8;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.shadowBlur = 6;
+    ctx.shadowColor = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  });
+}
+
+// ============================================================
+// DRAW HELPERS
+// ============================================================
+function toScreen(pt) {
+  return { x: (1 - pt.x) * canvas.width, y: pt.y * canvas.height };
+}
+
+function drawGlowLine(x1, y1, x2, y2, color, width, blur) {
+  ctx.save();
+  ctx.shadowBlur = blur;
+  ctx.shadowColor = color;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.globalAlpha = CFG.glowIntensity;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  // Inner bright core line
+  ctx.globalAlpha = 1;
+  ctx.shadowBlur = blur * 0.4;
+  ctx.lineWidth = width * 0.4;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawJoint(x, y, color, r, inner) {
+  ctx.save();
+  ctx.shadowBlur = CFG.glowBlur;
+  ctx.shadowColor = color;
+  ctx.fillStyle = color;
+  ctx.globalAlpha = 0.6;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowBlur = 4;
+  ctx.beginPath();
+  ctx.arc(x, y, inner, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHand(landmarks) {
+  // Draw palm skeleton
+  PALM_CONNECTIONS.forEach(([a, b]) => {
+    const pa = toScreen(landmarks[a]);
+    const pb = toScreen(landmarks[b]);
+    drawGlowLine(pa.x, pa.y, pb.x, pb.y, CFG.palmColor, CFG.lineWidth * 0.8, CFG.glowBlur * 0.6);
+  });
+
+  // Draw connections between all fingertips
+  const tips = FINGERTIPS.map(i => toScreen(landmarks[i]));
+  for (let i = 0; i < tips.length; i++) {
+    for (let j = i + 1; j < tips.length; j++) {
+      drawGlowLine(tips[i].x, tips[i].y, tips[j].x, tips[j].y, CFG.lineColor, CFG.lineWidth * 1.4, CFG.glowBlur);
+    }
+  }
+
+  // Draw joints at every landmark
+  landmarks.forEach((pt, idx) => {
+    const s      = toScreen(pt);
+    const isTip  = FINGERTIPS.includes(idx);
+    const r      = isTip ? CFG.jointRadius : CFG.jointRadius * 0.55;
+    const inner  = isTip ? CFG.innerJointRadius : CFG.innerJointRadius * 0.6;
+    const col    = isTip ? CFG.accentColor : CFG.jointColor;
+    drawJoint(s.x, s.y, col, r, inner);
+  });
+}
+
+// ============================================================
+// PINCH DETECTION
+// Adjust CFG.pinchThreshold to change trigger sensitivity
+// ============================================================
+function checkPinch(hands) {
+  if (!hands || hands.length === 0) { pinchCounter = 0; return false; }
+  let triggered = false;
+  hands.forEach(lm => {
+    const tips  = FINGERTIPS.map(i => lm[i]);
+    const cx    = tips.reduce((s, p) => s + p.x, 0) / tips.length;
+    const cy    = tips.reduce((s, p) => s + p.y, 0) / tips.length;
+    const maxDist = Math.max(...tips.map(p => Math.hypot(p.x - cx, p.y - cy)));
+    if (maxDist < CFG.pinchThreshold) {
+      triggered = true;
+      morphX = (1 - cx) * canvas.width;
+      morphY = cy * canvas.height;
+    }
+  });
+  return triggered;
+}
+
+// ============================================================
+// MAIN RENDER LOOP
+// ============================================================
+function renderFrame() {
+  animFrame++;
+  morphAngle += 0.01;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Dark vignette
+  const vg = ctx.createRadialGradient(
+    canvas.width / 2, canvas.height / 2, canvas.height * 0.2,
+    canvas.width / 2, canvas.height / 2, canvas.height * 0.8
+  );
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Background HUD grid
+  ctx.save();
+  ctx.strokeStyle = '#00ff2211';
+  ctx.lineWidth = 0.5;
+  const gsize = 60;
+  for (let x = 0; x < canvas.width; x += gsize) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+  }
+  for (let y = 0; y < canvas.height; y += gsize) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+  }
+  ctx.restore();
+
+  if (smoothedHands && smoothedHands.length > 0) {
+    const isPinching = checkPinch(smoothedHands);
+
+    if (isPinching) {
+      pinchCounter++;
+      if (pinchCounter >= CFG.pinchHoldFrames && !morphActive) {
+        morphActive = true;
+        spawnParticles(morphX, morphY);
+      }
+    } else {
+      if (morphActive) spawnParticles(morphX, morphY);
+      pinchCounter = 0;
+      morphActive  = false;
+    }
+
+    // Fade morph in/out
+    morphAlpha += morphActive ? 0.06 : -0.06;
+    morphAlpha = Math.max(0, Math.min(1, morphAlpha));
+
+    // Hide hand lines when morph is fully visible
+    if (morphAlpha < 0.95) {
+      smoothedHands.forEach(drawHand);
+    }
+
+    // Draw morph object
+    if (morphAlpha > 0) {
+      drawMorphObject(morphAlpha, morphAngle);
+      ctx.save();
+      ctx.shadowBlur = 60 * morphAlpha;
+      ctx.shadowColor = CFG.accentColor;
+      ctx.globalAlpha = morphAlpha * 0.9;
+      ctx.drawImage(morphCanvas, morphX - 100, morphY - 100, 200, 200);
+      ctx.restore();
+    }
+  }
+
+  updateParticles();
+
+  // HUD horizontal scan pulse
+  ctx.save();
+  ctx.strokeStyle = CFG.primaryColor;
+  ctx.lineWidth = 0.5;
+  ctx.globalAlpha = 0.08 + 0.04 * Math.sin(animFrame * 0.05);
+  const scanY = (animFrame * 1.5) % canvas.height;
+  ctx.beginPath(); ctx.moveTo(0, scanY); ctx.lineTo(canvas.width, scanY); ctx.stroke();
+  ctx.restore();
+
+  gestureLabel.style.opacity = morphAlpha > 0.5 ? morphAlpha : 0;
+
+  requestAnimationFrame(renderFrame);
+}
+
+// ============================================================
+// MEDIAPIPE HANDS SETUP
+// ============================================================
+async function initMediaPipe(progress) {
+  progress(0.1);
+
+  await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js');
+  progress(0.4);
+  await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js');
+  progress(0.7);
+
+  if (!window.Hands) throw new Error('MediaPipe Hands failed to load');
+
+  const handsModel = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+  });
+
+  handsModel.setOptions({
+    maxNumHands:            2,
+    modelComplexity:        1,    // 0 = lite/fast, 1 = full/accurate
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence:  0.5,
+  });
+
+  handsModel.onResults(results => {
+    const detected = results.multiHandLandmarks || [];
+    statusEl.textContent = `⬡ NEURAL TRACKING ACTIVE — ${detected.length} HAND${detected.length !== 1 ? 'S' : ''}`;
+
+    if (detected.length === 0) { smoothedHands = []; return; }
+
+    while (smoothedHands.length < detected.length) smoothedHands.push(null);
+    while (smoothedHands.length > detected.length) smoothedHands.pop();
+    detected.forEach((lm, i) => {
+      smoothedHands[i] = smoothHand(smoothedHands[i], lm, CFG.smoothFactor);
+    });
+  });
+
+  progress(0.85);
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
+  });
+  video.srcObject = stream;
+  await new Promise(r => video.onloadedmetadata = r);
+  progress(1);
+
+  const cam = new Camera(video, {
+    onFrame: async () => { await handsModel.send({ image: video }); },
+    width: 1280, height: 720
+  });
+  cam.start();
+}
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+// ============================================================
+// BOOT
+// ============================================================
+(async () => {
+  renderFrame();
+  try {
+    await initMediaPipe(p => { loadingFill.style.width = (p * 100) + '%'; });
+    loadingOverlay.style.transition = 'opacity 0.6s';
+    loadingOverlay.style.opacity = '0';
+    setTimeout(() => loadingOverlay.style.display = 'none', 700);
+  } catch (e) {
+    loadingOverlay.innerHTML = `
+      <div style="color:#ff4444;font-size:13px;letter-spacing:2px;text-align:center;padding:24px;">
+        CAMERA ACCESS REQUIRED<br><br>
+        <span style="font-size:11px;opacity:0.7;">Allow camera permissions and reload the page.</span><br><br>
+        <span style="font-size:10px;opacity:0.5;">Error: ${e.message}</span>
+      </div>`;
+  }
+})();
+</script>
+</body>
+</html>
